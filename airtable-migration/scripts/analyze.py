@@ -43,13 +43,13 @@ def safe_folder(name: str) -> str:
 # ── Fetch Airtable schema ─────────────────────────────────────────────────────
 print("Fetching Airtable schema...")
 hdrs = {"Authorization": f"Bearer {PAT}"}
-resp = requests.get(f"https://api.airtable.com/v0/meta/bases/{BASE}/tables", headers=hdrs)
+resp = requests.get(f"https://api.airtable.com/v0/meta/bases/{BASE}/tables", headers=hdrs, timeout=60)
 resp.raise_for_status()
 at_tables = {t["name"]: t for t in resp.json()["tables"]}
 print(f"  Found {len(at_tables)} Airtable tables: {', '.join(at_tables.keys())}")
 
 # Fetch base info
-base_resp = requests.get(f"https://api.airtable.com/v0/meta/bases/{BASE}", headers=hdrs)
+base_resp = requests.get(f"https://api.airtable.com/v0/meta/bases/{BASE}", headers=hdrs, timeout=60)
 base_name = base_resp.json().get("name", BASE) if base_resp.ok else BASE
 print(f"  Base: {base_name} ({BASE})")
 
@@ -118,6 +118,15 @@ def check_table(table_name, tdef):
                                     "message": f"FK field '{at_name}' not in this base"})
         else:
             mapped_count += 1
+            # Issue Type C: Airtable allows several links but Shesha holds one
+            at_f = at_fields[at_name]
+            if (at_f["type"] == "multipleRecordLinks"
+                    and not at_f.get("options", {}).get("prefersSingleRecordLink", False)):
+                table_warnings.append({"table": table_name, "severity": "warning",
+                                        "field": at_name, "shesha": fkdef["shesha"],
+                                        "message": f"Multiple links allowed in Airtable but '{fkdef['shesha']}' "
+                                                   f"is a single FK — only the first link is migrated "
+                                                   f"(see balancing report Data Warnings for affected records)"})
 
     # Check M:M fields
     for at_name, mmdef in tdef.get("mm_fields", {}).items():
@@ -216,6 +225,15 @@ if unmapped:
         ftype = w.get("at_type","?")
         action = "Add property to entity" if ftype not in ("formula","multipleLookupValues","autoNumber") else "Skip (computed field)"
         lines.append(f"| {w['table']} | `{fname}` | {ftype} | {action} |")
+
+# Multiple links → single FK (Issue Type C)
+multi = [w for w in warnings if "single FK" in w["message"]]
+if multi:
+    lines.append("\n## Multiple Links Into a Single FK (Issue Type C)\n")
+    lines.append("| Table | Airtable Field | Shesha Property |")
+    lines.append("|---|---|---|")
+    for w in multi:
+        lines.append(f"| {w['table']} | `{w['field']}` | `{w['shesha']}` |")
 
 # Known enum mapping notes
 lines.append("\n## Known Mapping Decisions\n")

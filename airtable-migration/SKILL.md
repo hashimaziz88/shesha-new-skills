@@ -77,6 +77,8 @@ Reverse-link fields (e.g., "Used by Views", "Used by Background Jobs") are safe 
 ### Issue Type C — Multiple links where Shesha has single FK
 E.g., Airtable "Module" is `multipleRecordLinks` but `ViewDefinition.Module` is a single FK. The migration takes only the FIRST linked record.
 
+`analyze.py` lists these fields under **Multiple Links Into a Single FK**, and every record that actually has more than one link appears in the balancing report's **Data Warnings**.
+
 **Options (ask user):**
 1. Change entity to `IList<T>` + junction entity + migration (big change)
 2. Accept first-only behaviour (warn user about potential data loss)
@@ -110,7 +112,9 @@ Confirm the backend has been restarted and builds successfully before Phase 3.
 ## Phase 3: Migration Execution
 
 ```powershell
-# Dry run first — validates transforms without writing to Shesha
+# Dry run first — validates transforms without writing to Shesha.
+# Needs no Shesha login, and never writes id-map.json or junction-map.json,
+# so it cannot affect the next live run.
 python .claude/skills/airtable-migration/scripts/migrate.py --dry-run
 
 # Live migration
@@ -120,11 +124,16 @@ python .claude/skills/airtable-migration/scripts/migrate.py
 python .claude/skills/airtable-migration/scripts/migrate.py --table "Notifications"
 ```
 
-**Two-pass strategy:**
+**Strategy:**
 - **Pass 1**: Creates all entity records with simple fields + FK references. Saves Airtable ID → Shesha GUID in `migration-state/id-map.json`
-- **Pass 2**: Creates all M:M junction entity records using the ID map
+- **Pass 1b**: Sets FK links whose target was created after the record itself (self-references such as Menu → Parent or Entity → Base Class, or tables later in `migration_order`)
+- **Pass 2**: Creates M:M junction entity records using the ID map. Each link created is recorded in `migration-state/junction-map.json`
 
-**Restartability**: Already-migrated records (found in `id-map.json`) are skipped. Safe to re-run after failures.
+**Restartability**: Already-migrated records (in `id-map.json`) and links (in `junction-map.json`) are skipped. Safe to re-run after failures: no duplicate records or links.
+
+**No silent loss:** anything that is saved but loses data — an option missing from `enum-map.json`, text truncated by `max_length`, a second link dropped by a single FK, a link to a record that was not migrated — is listed under **Data Warnings** in the balancing report and in `warnings.json`.
+
+**Upgrading from a run made before `junction-map.json` existed:** links for those older records may already exist in Shesha, so pass 2 only creates links for records inserted in the current run and prints a warning. To back-fill links for older records, rebuild `junction-map.json` from Shesha first (or confirm no links exist yet and create an empty `{}` file).
 
 ## Phase 3b: Reconcile (Back-fill Missing Fields)
 
@@ -141,7 +150,7 @@ python .claude/skills/airtable-migration/scripts/migrate.py --reconcile --table 
 **How reconcile works:**
 - For records already in `id-map.json`: calls UPDATE (not CREATE) with the current full field mapping
 - For records NOT yet in `id-map.json`: creates them normally
-- Pass 2 (junction creation): only runs for newly-created records — already-migrated records are skipped to prevent duplicate junctions
+- Pass 2 (junction creation): creates only links missing from `junction-map.json`, so reconcile also back-fills M:M links added to `entity-map.json` later
 
 **When to reconcile:**
 - A `multiselect_enum` or `multiselect_text` field was added to `entity-map.json` after migration
@@ -155,7 +164,8 @@ Reports are saved to `migration-state/{base-name}/balancing-report.md` (a folder
 After migration, read the report and present a summary:
 - Source record count vs inserted/updated count per table
 - Number of failed records
-- Any errors from `migration-state/errors.json`
+- Any errors from `migration-state/{base-name}/errors.json` (each error names the Airtable table and record ID)
+- Any data warnings from `migration-state/{base-name}/warnings.json`
 
 If failures exist, investigate `errors.json`, fix the root cause, and re-run Phase 3 (already-inserted records are automatically skipped).
 
@@ -163,7 +173,7 @@ If failures exist, investigate `errors.json`, fix the root cause, and re-run Pha
 
 | Type | Airtable source | Shesha storage | Notes |
 |---|---|---|---|
-| `text` | singleLineText, multilineText, url | `string` | Truncated to `StringLength` if set |
+| `text` | singleLineText, multilineText, url | `string` | Add `"max_length": N` to truncate to the entity's `StringLength`; each truncation is reported as a data warning |
 | `number` | number | `int`/`decimal` | |
 | `bool` | checkbox | `bool` | |
 | `date` | date | `DateTime` | ISO date only (no time) |
@@ -226,4 +236,4 @@ For each of the 20+ Airtable bases:
 4. Run Phase 3 — each base gets its own `BaseProject` record; the `id-map.json` accumulates cross-base state
 5. Reports save to `migration-state/{base-name}/` — separate folder per base keeps them organised
 
-To reset and re-migrate a specific base, delete its entries from `id-map.json` (the Airtable record IDs starting with `rec...` for that base, plus the `BASE_{baseId}` key).
+To reset and re-migrate a specific base, delete its entries from `id-map.json` (the Airtable record IDs starting with `rec...` for that base, plus the `BASE_{baseId}` key) and the matching entries from `junction-map.json` (keys are `Junction|recThis|recOther`).

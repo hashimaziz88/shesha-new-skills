@@ -64,12 +64,22 @@ def safe_folder(name):
     s = re.sub(r"[^\w\s-]", "", name)
     return re.sub(r"\s+", "_", s.strip())
 
+def at_get(url, params=None):
+    """GET from Airtable, waiting 30 s and retrying when rate-limited (HTTP 429)."""
+    for _ in range(5):
+        r = requests.get(url, headers=AT_HDRS, params=params, timeout=60)
+        if r.status_code != 429:
+            return r
+        print("    Airtable rate limit reached, waiting 30 s...")
+        time.sleep(30)
+    return r
+
 def at_fetch_all(table_name):
     records, params = [], {"pageSize": 100}
     while True:
-        r = requests.get(
+        r = at_get(
             f"https://api.airtable.com/v0/{BASE}/{requests.utils.quote(table_name)}",
-            headers=AT_HDRS, params=params)
+            params)
         r.raise_for_status()
         data = r.json()
         records.extend(data.get("records", []))
@@ -80,7 +90,7 @@ def at_fetch_all(table_name):
     return records
 
 def at_schema():
-    r = requests.get(f"https://api.airtable.com/v0/meta/bases/{BASE}/tables", headers=AT_HDRS)
+    r = at_get(f"https://api.airtable.com/v0/meta/bases/{BASE}/tables")
     r.raise_for_status()
     return {t["name"]: t for t in r.json()["tables"]}
 
@@ -283,7 +293,7 @@ def main():
     sh_login()
 
     at_schema_map = at_schema()
-    base_info     = requests.get(f"https://api.airtable.com/v0/meta/bases/{BASE}", headers=AT_HDRS).json()
+    base_info     = at_get(f"https://api.airtable.com/v0/meta/bases/{BASE}").json()
     base_name     = base_info.get("name", BASE)
     bp_at_key     = f"BASE_{BASE}"
     base_project_id = id_map.get(bp_at_key)

@@ -8,10 +8,12 @@ Two-pass strategy:
 
 Reconcile mode (--reconcile):
   Updates already-migrated records with fields that may have been missed or added
-  since the initial migration. Does NOT re-create junctions (only updates scalar fields).
+  since the initial migration, and creates any M:M links that are still missing.
 
 State is stored in migration-state/ for restartability:
   id-map.json             – Airtable record ID → Shesha GUID (skip already-inserted records)
+  junction-map.json       – M:M links already created (re-runs never duplicate a link)
+  A --dry-run never writes either file.
   {base-name}/
     balancing-report.md   – source vs target counts + error log (folder per base)
 
@@ -68,27 +70,59 @@ enum_map   = json.load(open(enum_path))
 
 os.makedirs("migration-state", exist_ok=True)
 
-ID_MAP_PATH = "migration-state/id-map.json"
-id_map = json.load(open(ID_MAP_PATH)) if os.path.exists(ID_MAP_PATH) else {}
+ID_MAP_PATH       = "migration-state/id-map.json"
+JUNCTION_MAP_PATH = "migration-state/junction-map.json"
+id_map       = json.load(open(ID_MAP_PATH)) if os.path.exists(ID_MAP_PATH) else {}
+# Junctions already created, keyed "Junction|thisId|otherId", so re-runs and
+# reconcile never create the same link twice.
+junction_map = json.load(open(JUNCTION_MAP_PATH)) if os.path.exists(JUNCTION_MAP_PATH) else {}
 
-errors = []   # {table, record_id, message}
-counts = {}   # {table: {source, inserted, skipped, failed, updated, junctions}}
+errors   = []   # {table, record_id, message}
+warnings = []   # data that did not reach Shesha but did not fail a record
+counts   = {}   # {table: {source, inserted, skipped, failed, updated, junctions}}
+pending_fks = []  # FK links whose target did not exist yet in pass 1 (resolved in pass 1b)
+created_this_run = set()  # Airtable record IDs inserted during this run
+
+REQUEST_TIMEOUT = 60
 
 def save_id_map():
+    # A dry run creates fake IDs: never persist them, or the next live run
+    # would treat every record as already migrated.
+    if args.dry_run:
+        return
     with open(ID_MAP_PATH, "w") as f:
         json.dump(id_map, f, indent=2)
 
+def save_junction_map():
+    if args.dry_run:
+        return
+    with open(JUNCTION_MAP_PATH, "w") as f:
+        json.dump(junction_map, f, indent=2)
+
+def warn(table: str, at_id: str, field: str, message: str):
+    warnings.append({"table": table, "at_id": at_id, "field": field, "message": message})
+
 # ── Airtable helpers ──────────────────────────────────────────────────────────
 AT_HDRS = {"Authorization": f"Bearer {PAT}"}
+
+def at_get(url: str, params: dict | None = None):
+    """GET from Airtable, waiting 30 s and retrying when rate-limited (HTTP 429)."""
+    for attempt in range(5):
+        r = requests.get(url, headers=AT_HDRS, params=params, timeout=REQUEST_TIMEOUT)
+        if r.status_code != 429:
+            return r
+        print("    Airtable rate limit reached, waiting 30 s...")
+        time.sleep(30)
+    return r
 
 def at_fetch_all(table_id_or_name: str) -> list:
     """Fetch all records from an Airtable table (handles pagination)."""
     records = []
     params  = {"pageSize": 100}
     while True:
-        r = requests.get(
+        r = at_get(
             f"https://api.airtable.com/v0/{BASE}/{requests.utils.quote(table_id_or_name)}",
-            headers=AT_HDRS, params=params
+            params=params
         )
         r.raise_for_status()
         data = r.json()
@@ -101,7 +135,7 @@ def at_fetch_all(table_id_or_name: str) -> list:
     return records
 
 def at_schema() -> dict:
-    r = requests.get(f"https://api.airtable.com/v0/meta/bases/{BASE}/tables", headers=AT_HDRS)
+    r = at_get(f"https://api.airtable.com/v0/meta/bases/{BASE}/tables")
     r.raise_for_status()
     return {t["name"]: t for t in r.json()["tables"]}
 
@@ -112,37 +146,40 @@ sh_token   = None
 def sh_login():
     global sh_token
     r = sh_session.post(f"{SH_URL}/api/TokenAuth/Authenticate",
-                        json={"userNameOrEmailAddress": SH_USER, "password": SH_PASS})
+                        json={"userNameOrEmailAddress": SH_USER, "password": SH_PASS},
+                        timeout=REQUEST_TIMEOUT)
     r.raise_for_status()
     sh_token = r.json()["result"]["accessToken"]
     sh_session.headers.update({"Authorization": f"Bearer {sh_token}"})
     print("Authenticated to Shesha")
 
-def sh_create(entity: str, payload: dict) -> str | None:
+def sh_create(entity: str, payload: dict, ctx: dict | None = None) -> str | None:
     """POST to Shesha CRUD Create. Returns the new Shesha ID."""
     if args.dry_run:
         print(f"  [DRY-RUN] Would create {entity}: {list(payload.keys())}")
         return f"dry-run-{entity}-{id(payload)}"
-    r = sh_session.post(f"{SH_URL}/api/dynamic/{MOD}/{entity}/Crud/Create", json=payload)
+    r = sh_session.post(f"{SH_URL}/api/dynamic/{MOD}/{entity}/Crud/Create", json=payload,
+                        timeout=REQUEST_TIMEOUT)
     if r.ok:
         data = r.json()
         if data.get("success"):
             return data.get("result", {}).get("id")
-        errors.append({"entity": entity, "message": data.get("error", {}).get("message", "Unknown"), "payload": str(payload)[:200]})
+        errors.append({**(ctx or {}), "entity": entity, "message": data.get("error", {}).get("message", "Unknown"), "payload": str(payload)[:200]})
     else:
-        errors.append({"entity": entity, "status": r.status_code, "message": r.text[:300], "payload": str(payload)[:200]})
+        errors.append({**(ctx or {}), "entity": entity, "status": r.status_code, "message": r.text[:300], "payload": str(payload)[:200]})
     return None
 
-def sh_update(entity: str, shesha_id: str, payload: dict) -> bool:
+def sh_update(entity: str, shesha_id: str, payload: dict, ctx: dict | None = None) -> bool:
     """PUT to Shesha CRUD Update."""
     if args.dry_run:
         print(f"  [DRY-RUN] Would update {entity} {shesha_id}: {list(payload.keys())}")
         return True
     payload["id"] = shesha_id
-    r = sh_session.put(f"{SH_URL}/api/dynamic/{MOD}/{entity}/Crud/Update", json=payload)
+    r = sh_session.put(f"{SH_URL}/api/dynamic/{MOD}/{entity}/Crud/Update", json=payload,
+                       timeout=REQUEST_TIMEOUT)
     if r.ok and r.json().get("success"):
         return True
-    errors.append({"entity": entity, "id": shesha_id, "message": r.text[:300]})
+    errors.append({**(ctx or {}), "entity": entity, "id": shesha_id, "message": r.text[:300]})
     return False
 
 # ── Field transformation ──────────────────────────────────────────────────────
@@ -154,8 +191,10 @@ def resolve_enum(value: str | None, enum_ref: str) -> int | None:
     mapping = enum_map.get(enum_ref, {})
     return mapping.get(value)
 
-def transform_simple_fields(at_fields: dict, tdef: dict) -> dict:
-    """Build Shesha payload from simple (non-link) Airtable fields."""
+def transform_simple_fields(at_fields: dict, tdef: dict, table: str = "", at_id: str = "") -> dict:
+    """Build Shesha payload from simple (non-link) Airtable fields.
+    Anything that cannot be carried across (unmapped option, truncated text) is
+    recorded with warn() instead of being dropped silently."""
     payload = {}
     for at_name, fdef in tdef.get("fields", {}).items():
         val = at_fields.get(at_name)
@@ -163,7 +202,12 @@ def transform_simple_fields(at_fields: dict, tdef: dict) -> dict:
             continue
         t = fdef["type"]
         if t == "text":
-            payload[fdef["shesha"]] = str(val) if val else None
+            text = str(val) if val else None
+            max_len = fdef.get("max_length")
+            if text and max_len and len(text) > max_len:
+                warn(table, at_id, at_name, f"Text truncated from {len(text)} to {max_len} characters")
+                text = text[:max_len]
+            payload[fdef["shesha"]] = text
         elif t == "number":
             payload[fdef["shesha"]] = val
         elif t == "bool":
@@ -174,6 +218,8 @@ def transform_simple_fields(at_fields: dict, tdef: dict) -> dict:
             int_val = resolve_enum(val, fdef["enum_ref"])
             if int_val is not None:
                 payload[fdef["shesha"]] = int_val
+            else:
+                warn(table, at_id, at_name, f"Option '{val}' has no mapping in enum-map['{fdef['enum_ref']}'] — left empty")
         elif t == "multiselect_enum":
             # Airtable multi-select is a list of strings; combine into a bitmask
             items = val if isinstance(val, list) else [val]
@@ -183,6 +229,8 @@ def transform_simple_fields(at_fields: dict, tdef: dict) -> dict:
                 item_val = mapping.get(item)
                 if item_val is not None:
                     bitmask |= item_val
+                else:
+                    warn(table, at_id, at_name, f"Option '{item}' has no mapping in enum-map['{fdef.get('enum_ref', '')}'] — left out")
             if bitmask > 0:
                 payload[fdef["shesha"]] = bitmask
         elif t == "multiselect_text":
@@ -190,6 +238,8 @@ def transform_simple_fields(at_fields: dict, tdef: dict) -> dict:
             items = val if isinstance(val, list) else [val]
             joined = ", ".join(str(i) for i in items if i)
             if joined:
+                if len(joined) > 500:
+                    warn(table, at_id, at_name, f"Text truncated from {len(joined)} to 500 characters")
                 payload[fdef["shesha"]] = joined[:500]
     return payload
 
@@ -199,16 +249,25 @@ def resolve_fk(at_record_ids: list) -> str | None:
         return None
     return id_map.get(at_record_ids[0])
 
-def transform_fk_fields(at_fields: dict, tdef: dict) -> dict:
-    """Add FK reference objects to payload."""
+def transform_fk_fields(at_fields: dict, tdef: dict, table: str = "", at_id: str = "") -> dict:
+    """Add FK reference objects to payload.
+    - More than one link where Shesha holds one: the first is kept and a warning recorded.
+    - Target not migrated yet (e.g. a self-reference such as Menu.Parent, or a table
+      later in migration_order): queued in pending_fks and retried after pass 1."""
     payload = {}
     for at_name, fkdef in tdef.get("fk_fields", {}).items():
         links = at_fields.get(at_name)
         if not links:
             continue
+        if len(links) > 1:
+            warn(table, at_id, at_name,
+                 f"{len(links)} links in Airtable but '{fkdef['shesha']}' holds one — only the first was kept")
         shesha_id = resolve_fk(links)
         if shesha_id:
             payload[fkdef["shesha"]] = {"id": shesha_id}
+        else:
+            pending_fks.append({"table": table, "entity": tdef["entity"], "at_id": at_id,
+                                "field": at_name, "shesha": fkdef["shesha"], "target_at_id": links[0]})
     return payload
 
 # ── Main migration ────────────────────────────────────────────────────────────
@@ -227,13 +286,14 @@ def migrate_table(table_name: str, tdef: dict, base_project_id: str, at_records:
             continue
 
         # Build payload
-        payload = transform_simple_fields(at_fields, tdef)
-        payload.update(transform_fk_fields(at_fields, tdef))
+        payload = transform_simple_fields(at_fields, tdef, table_name, at_id)
+        payload.update(transform_fk_fields(at_fields, tdef, table_name, at_id))
+        ctx = {"table": table_name, "at_id": at_id}
 
         if already_migrated and args.reconcile:
             # UPDATE existing record with current field set
             shesha_id = id_map[at_id]
-            if sh_update(entity, shesha_id, payload):
+            if sh_update(entity, shesha_id, payload, ctx):
                 tcount["updated"] += 1
             else:
                 tcount["failed"] += 1
@@ -250,9 +310,10 @@ def migrate_table(table_name: str, tdef: dict, base_project_id: str, at_records:
         if entity == "ProjectsDefinition" and "name" not in payload:
             payload["name"] = payload.get("projectCode", "[Unnamed Project]")[:200]
 
-        shesha_id = sh_create(entity, payload)
+        shesha_id = sh_create(entity, payload, ctx)
         if shesha_id:
             id_map[at_id] = shesha_id
+            created_this_run.add(at_id)
             tcount["inserted"] += 1
         else:
             tcount["failed"] += 1
@@ -263,46 +324,69 @@ def migrate_table(table_name: str, tdef: dict, base_project_id: str, at_records:
           f"{tcount['failed']} failed{updated_note} (of {tcount['source']} source records)")
     return tcount
 
-def migrate_junctions(table_name: str, tdef: dict, at_records: list):
+def resolve_pending_fks():
+    """Pass 1b: set FK links whose target record only existed after the record itself
+    was created (self-references, or tables later in migration_order)."""
+    resolved = 0
+    for p in pending_fks:
+        this_sh  = id_map.get(p["at_id"])
+        other_sh = id_map.get(p["target_at_id"])
+        if this_sh and other_sh:
+            if sh_update(p["entity"], this_sh, {p["shesha"]: {"id": other_sh}},
+                         {"table": p["table"], "at_id": p["at_id"]}):
+                resolved += 1
+        else:
+            warn(p["table"], p["at_id"], p["field"],
+                 f"Linked record {p['target_at_id']} was not migrated — link not set")
+    if pending_fks:
+        print(f"  {resolved} of {len(pending_fks)} deferred links set")
+
+def migrate_junctions(table_name: str, tdef: dict, at_records: list, legacy_state: bool):
     """Pass 2: create junction entity records for M:M fields.
-    In reconcile mode, only processes records NOT already in id-map (new records only)
-    to avoid creating duplicate junctions for existing records.
+    Every created link is recorded in junction-map.json, so re-runs and --reconcile
+    create only links that are missing — never duplicates.
+    legacy_state: id-map.json exists from a run made before junction-map.json existed.
+    Links for those older records may already exist, so only records created in this
+    run get links (the old, safe behaviour), and a warning says so.
     """
     j_counts = {}
     for at_name, mmdef in tdef.get("mm_fields", {}).items():
         junction   = mmdef["junction"]
         j_this_key = mmdef["j_this"]
         j_other_key= mmdef["j_other"]
-        target_table = mmdef["target_table"]
-        inserted = failed = 0
+        inserted = failed = existing = 0
 
         for rec in at_records:
             at_id   = rec["id"]
-
-            # In reconcile mode, skip junction creation for already-existing records
-            # (junctions were already created; re-creating would cause duplicates)
-            if args.reconcile and at_id in id_map:
-                continue
-
             this_sh = id_map.get(at_id)
             if not this_sh:
                 continue
+            if legacy_state and at_id not in created_this_run:
+                continue
             linked_ids = {k.strip(): v for k, v in rec.get("fields", {}).items()}.get(at_name, [])
             for linked_at_id in linked_ids:
+                key = f"{junction}|{at_id}|{linked_at_id}"
+                if key in junction_map:
+                    existing += 1
+                    continue
                 other_sh = id_map.get(linked_at_id)
                 if not other_sh:
+                    warn(table_name, at_id, at_name,
+                         f"Linked record {linked_at_id} was not migrated — link not created")
                     continue
                 junc_payload = {
                     j_this_key:  {"id": this_sh},
                     j_other_key: {"id": other_sh}
                 }
-                sh_id = sh_create(junction, junc_payload)
+                sh_id = sh_create(junction, junc_payload, {"table": table_name, "at_id": at_id})
                 if sh_id:
+                    junction_map[key] = sh_id
                     inserted += 1
                 else:
                     failed += 1
+        save_junction_map()
 
-        j_counts[at_name] = {"inserted": inserted, "failed": failed}
+        j_counts[at_name] = {"inserted": inserted, "failed": failed, "existing": existing}
         if inserted or failed:
             print(f"    {table_name}.{at_name} → {junction}: {inserted} links created, {failed} failed")
 
@@ -310,11 +394,19 @@ def migrate_junctions(table_name: str, tdef: dict, at_records: list):
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 def main():
-    sh_login()
+    if args.dry_run:
+        print("DRY RUN — nothing is written to Shesha or to migration-state/*.json")
+    else:
+        sh_login()
+
+    # id-map.json from a run made before junction-map.json existed: its links may already
+    # exist in Shesha, so pass 2 must not recreate them.
+    legacy_state = bool(id_map) and not os.path.exists(JUNCTION_MAP_PATH)
 
     at_schema_map = at_schema()
 
-    base_name = requests.get(f"https://api.airtable.com/v0/meta/bases/{BASE}", headers=AT_HDRS).json().get("name", BASE)
+    base_resp = at_get(f"https://api.airtable.com/v0/meta/bases/{BASE}")
+    base_name = base_resp.json().get("name", BASE) if base_resp.ok else BASE
     bp_at_key = f"BASE_{BASE}"
 
     if bp_at_key not in id_map:
@@ -360,15 +452,23 @@ def main():
         tc = migrate_table(table_name, tdef, base_project_id, all_records[table_name])
         counts[table_name] = tc
 
-    # PASS 2: M:M junctions (new records only; reconcile mode skips already-migrated)
+    # PASS 1b: FK links whose target was created after the record itself
+    if pending_fks:
+        print("\n── Pass 1b: Setting deferred links ──")
+        resolve_pending_fks()
+
+    # PASS 2: M:M junctions (only links not already in junction-map.json)
     print("\n── Pass 2: Creating junction records ──")
+    if legacy_state:
+        print("  ⚠️ id-map.json predates junction-map.json: links are created only for records "
+              "inserted in this run, to avoid duplicating links made by earlier runs.")
     for table_name in order:
         if table_name not in all_records:
             continue
         tdef = entity_map["tables"].get(table_name)
         if not tdef or not tdef.get("mm_fields"):
             continue
-        jc = migrate_junctions(table_name, tdef, all_records[table_name])
+        jc = migrate_junctions(table_name, tdef, all_records[table_name], legacy_state)
         counts[table_name]["junctions"] = jc
 
     # ── Balancing report — saved in migration-state/{base-name}/ ─────────────
@@ -412,17 +512,32 @@ def main():
     if errors:
         lines.append(f"\n## Errors ({len(errors)})\n")
         for i, e in enumerate(errors[:50], 1):
-            lines.append(f"{i}. **{e.get('entity','?')}**: {e.get('message','?')}")
+            where = f" ({e['table']} `{e['at_id']}`)" if e.get("at_id") else ""
+            lines.append(f"{i}. **{e.get('entity','?')}**{where}: {e.get('message','?')}")
             if "payload" in e:
                 lines.append(f"   Payload: `{e['payload']}`")
         if len(errors) > 50:
-            lines.append(f"\n... and {len(errors)-50} more errors (see migration-state/errors.json)")
+            lines.append(f"\n... and {len(errors)-50} more errors (see {report_dir / 'errors.json'})")
     else:
         lines.append("\n✅ No errors recorded.")
 
+    # Data that did not reach Shesha without failing a record: unmapped options,
+    # truncated text, extra links dropped, links to records that were not migrated.
+    if warnings:
+        lines.append(f"\n## Data Warnings ({len(warnings)})\n")
+        lines.append("These records were saved, but some of their Airtable data did not reach Shesha.\n")
+        lines.append("| Table | Airtable record | Field | Warning |")
+        lines.append("|---|---|---|---|")
+        for w in warnings[:200]:
+            lines.append(f"| {w['table']} | `{w['at_id']}` | {w['field']} | {w['message']} |")
+        if len(warnings) > 200:
+            lines.append(f"\n... and {len(warnings)-200} more (see {report_dir / 'warnings.json'})")
+    else:
+        lines.append("\n✅ No data warnings.")
+
     lines.append("\n## Recommendations")
     if total_fail > 0:
-        lines.append(f"- {total_fail} records failed. Check `migration-state/errors.json` and re-run migrate.py "
+        lines.append(f"- {total_fail} records failed. Check `{report_dir / 'errors.json'}` and re-run migrate.py "
                      f"(already-inserted records will be skipped, or use --reconcile to update existing ones)")
     if total_ins == total_src and not args.reconcile:
         lines.append(f"- All {total_src} source records successfully migrated")
@@ -436,10 +551,12 @@ def main():
     errors_path = report_dir / "errors.json"
     with open(errors_path, "w") as f:
         json.dump(errors, f, indent=2)
+    with open(report_dir / "warnings.json", "w") as f:
+        json.dump(warnings, f, indent=2)
 
     print(f"\n{'='*50}")
     action = "updated/inserted" if args.reconcile else "inserted"
-    print(f"DONE: {total_ins} {action}, {total_fail} failed, {total_src} source records")
+    print(f"DONE: {total_ins} {action}, {total_fail} failed, {len(warnings)} data warnings, {total_src} source records")
 
 if __name__ == "__main__":
     main()
