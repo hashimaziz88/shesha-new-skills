@@ -28,6 +28,9 @@ from pathlib import Path
 
 PROP_RE = re.compile(r'(\[StringLength\((\d+)\)\]\s*)?public\s+virtual\s+([\w<>?\.]+)\s+(\w+)\s*\{')
 CLASS_RE = re.compile(r'\bclass\s+(\w+)')
+ENUM_RE = re.compile(r'\benum\s+(\w+)')
+ENUM_VAL_RE = re.compile(r'^\s*(\w+)\s*=\s*(\d+)\s*,?', re.M)
+NS_RE = re.compile(r'\bnamespace\s+([\w\.]+)')
 
 
 def camel(name: str) -> str:
@@ -49,23 +52,31 @@ def find_domain_dir(cfg: dict, root: str = ".") -> Path | None:
 
 
 def load_domain_schema(cfg: dict, root: str = ".") -> dict | None:
-    """{ClassName: {camelProp: {"type": str, "max": int|None}}} or None."""
+    """{ClassName: {camelProp: {"type": str, "max": int|None}}} or None.
+    Also: schema["__enums__"] = {EnumName: {int values}}, schema["__ns__"] = {ClassName: namespace}."""
     d = find_domain_dir(cfg, root)
     if not d:
         return None
-    schema = {}
+    schema = {"__enums__": {}, "__ns__": {}}
     for f in d.rglob("*.cs"):
         text = f.read_text(encoding="utf-8", errors="replace")
+        em = ENUM_RE.search(text)
+        if em and not CLASS_RE.search(text):
+            schema["__enums__"][em.group(1)] = {int(v) for _, v in ENUM_VAL_RE.findall(text)}
+            continue
         m = CLASS_RE.search(text)
         if not m:
             continue
+        ns = NS_RE.search(text)
+        if ns:
+            schema["__ns__"][m.group(1)] = ns.group(1)
         props = {}
         for pm in PROP_RE.finditer(text):
             props[camel(pm.group(4))] = {"type": pm.group(3),
                                          "max": int(pm.group(2)) if pm.group(2) else None}
         if props:
             schema[m.group(1)] = props
-    return schema or None
+    return schema if len(schema) > 2 else None
 
 
 def adapt_entity_map(entity_map: dict, schema: dict | None):
@@ -141,6 +152,45 @@ def apply_projects_fallback(em: dict, schema: dict | None = None) -> str:
                     mm["j_other"] = "baseProject"
     return ("Backend has no ProjectsDefinition: Airtable Projects → BaseProject records, "
             "and every 'Project' link uses the link table's baseProject key.")
+
+
+def adapt_enum_map(enum_map: dict, entity_map: dict, schema: dict | None):
+    """Use each enum_ref's "_fallback" value for options whose value doesn't exist in the
+    backend's reference list (e.g. a backend without the Airtable statuses added in
+    RefListRsStatus 10-18). Returns (adapted_enum_map, notes)."""
+    em = copy.deepcopy(enum_map)
+    notes = []
+    if not schema or not schema.get("__enums__"):
+        return em, notes
+    enums = schema["__enums__"]
+    checked = set()
+    for td in entity_map.get("tables", {}).values():
+        ent = schema.get(td["entity"], {})
+        for fd in td.get("fields", {}).values():
+            ref = fd.get("enum_ref")
+            if fd.get("type") not in ("enum", "multiselect_enum") or not ref or (ref, fd["shesha"]) in checked:
+                continue
+            checked.add((ref, fd["shesha"]))
+            enum_name = ent.get(fd["shesha"], {}).get("type", "").rstrip("?")
+            values = enums.get(enum_name)
+            if values is None or fd.get("type") == "multiselect_enum":
+                continue
+            fb = em.get(ref, {}).get("_fallback", {})
+            for opt, v in list(em.get(ref, {}).items()):
+                if opt.startswith("_") or v is None or v in values:
+                    continue
+                if opt in fb:
+                    em[ref][opt] = fb[opt]
+                    notes.append(f"{enum_name} has no value {v} for '{opt}' in this backend — "
+                                 f"stored as {fb[opt] if fb[opt] is not None else 'empty'} instead")
+                else:
+                    notes.append(f"{enum_name} has no value {v} for '{opt}' in this backend")
+    return em, notes
+
+
+def entity_full_name(schema: dict | None, entity: str, default_ns: str) -> str:
+    ns = (schema or {}).get("__ns__", {}).get(entity) or default_ns
+    return f"{ns}.{entity}"
 
 
 def norm(s: str) -> str:

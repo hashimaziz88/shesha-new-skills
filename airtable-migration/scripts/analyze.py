@@ -40,7 +40,8 @@ entity_map_raw = json.load(open(map_path))
 # Fit the map to the backend in this project (reads its C# entity classes, if found)
 schema = st.load_domain_schema(cfg, cfg.get("project_root", "."))
 entity_map, schema_notes, schema_problems = st.adapt_entity_map(entity_map_raw, schema)
-enum_map   = json.load(open(enum_path))
+enum_map, _enum_notes = st.adapt_enum_map(json.load(open(enum_path)), entity_map, schema)
+schema_notes += _enum_notes
 
 os.makedirs("migration-state", exist_ok=True)
 

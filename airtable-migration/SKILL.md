@@ -58,6 +58,7 @@ All three scripts read the backend's C# entity classes (`schema_tools.py`) and f
 - **Projects:** backends without a `ProjectsDefinition` entity use `BaseProject` for projects (link tables such as `ModuleDefinitionProject` point at `baseProject`). The Airtable Projects table then migrates into `BaseProject` records (`projects_fallback` in `entity-map.json`), and every "Project" link uses the `baseProject` key. Each migrated record's owning `baseProject` is still the base-level BaseProject.
 - **Property names:** `shesha_alternatives` lists other names a property has had (e.g. Menu `parentMenu`/`parent`); the first that exists is used.
 - **Text lengths:** `[StringLength]` becomes `max_length`; longer text is truncated and reported.
+- **Reference list values:** the backend's `RefListRs*` enums are read too; an `enum-map.json` value the backend doesn't have falls back to that enum's `_fallback` value and is reported.
 - **Missing pieces:** a mapped table, property or link table the backend doesn't have is removed from the run and listed under **Backend Compatibility** in every report.
 
 Without the source (no `domain_dir`), `migrate.py` probes each entity's API instead: a 404 marks the table or link table as unavailable, and a missing `ProjectsDefinition` triggers the same Projects fallback.
@@ -147,6 +148,7 @@ python .claude/skills/airtable-migration/scripts/migrate.py --table "Notificatio
 - **Pass 1b**: Sets FK links whose target was created after the record itself (self-references such as Menu → Parent or Entity → Base Class, or tables later in `migration_order`)
 - **Pass 2**: Creates M:M junction entity records using the ID map. Each link created is recorded in `migration-state/junction-map.json`
 - **Pass 3**: Exports Airtable record comments to `comments.md` / `comments.json` (Shesha has no place for them yet; `--no-comments` to skip)
+- **Pass 4**: Uploads Airtable attachments as Shesha stored files on the migrated record (see Known Mapping Decisions 5)
 
 **Restartability**: Already-migrated records (in `id-map.json`) and links (in `junction-map.json`) are skipped. Safe to re-run after failures: no duplicate records or links.
 
@@ -232,7 +234,9 @@ Enum value mappings (Airtable option name → Shesha integer) are in `references
 
 ## Known Mapping Decisions (Pre-documented)
 
-1. **Status field**: Airtable uses "Req Ready", "Ready for Testing", "Tested", etc. which don't exist in `RefListRsStatus`. Current mapping: Req Ready→Done(3), Ready for Testing→Active(4), Tested→Done(3), "Partially Implemented"→InProgress(2), "Failed Testing"→FailedTesting(8), "Not Implemented"→NotImplemented(9).
+1. **Status field**: every Airtable status keeps its own value. `RefListRsStatus` has ReqReady=10, ReadyForTesting=11, Tested=12, InProduction=13, PreExistingModule=14, PartiallyImplemented=15, FullyImplemented=16, Implemented=17, Ready=18 (added to the backend 2026-12-15), and `RefListRsReleaseStatus` has Todo=7, ReqReady=8, ReadyForTesting=9, Tested=10, InProduction=11. On a backend without those values, `adapt_enum_map` uses each enum's `_fallback` (the old mapping, e.g. Req Ready→Done) and the reports list it under Lossy Value Mappings.
+
+1b. **"N/A" options**: `RefListRsEntityType` NotApplicable=6 and `RefListRsItemType` NotApplicable=5 store N/A as N/A (blank on backends without them).
 
 2. **ServiceType**: Airtable uses "Entity CRUD Service"/"Custom Service" (behaviour types), Shesha uses transport types. Maps to EntityCrud=6 and Custom=7 in `RefListRsServiceType`.
 
@@ -240,7 +244,7 @@ Enum value mappings (Airtable option name → Shesha integer) are in `references
 
 4. **ViewType**: "Picker"→Picker(7), "Workflow"→Workflow(8). All mapped.
 
-5. **Attachments**: Airtable `multipleAttachments` fields exist on most tables — skipped globally via `skip_field_types`. No `StoredFile` property on these entities. Explicitly skipped, not silently dropped. (Open question: upload them as Shesha StoredFiles.)
+5. **Attachments**: Airtable `multipleAttachments` fields are uploaded in pass 4 as Shesha stored files owned by the migrated record (`POST /api/StoredFile/Upload` with `ownerId` + `ownerType`). `attachment-map.json` prevents duplicate uploads. They show on any form that has a file list for the record — add one in the form designer where missing. `--no-attachments` (or `"migrate_attachments": false`) skips this.
 
 6. **Notification Mechanism**: Airtable `multipleSelects` field → `RefListRsNotificationType` bitflags (Email=1, SMS=2, Push=4, InApp=8, Webhook=16, SignalR=32). Stored as `MechanismLkp` bigint. If records were migrated before mechanism was added, run `--reconcile --table "Notifications"` to back-fill.
 

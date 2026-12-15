@@ -59,8 +59,9 @@ import schema_tools as st
 # Fit the map to the backend in this project (reads its C# entity classes, if found)
 schema = st.load_domain_schema(cfg, cfg.get("project_root", "."))
 entity_map, schema_notes, schema_problems = st.adapt_entity_map(json.load(open(map_path)), schema)
+enum_map, _enum_notes = st.adapt_enum_map(json.load(open(enum_path)), entity_map, schema)
+schema_notes += _enum_notes
 unavailable_tables = {p["table"] for p in schema_problems if p["field"] == "*"}
-enum_map   = json.load(open(enum_path))
 
 ID_MAP_PATH = "migration-state/id-map.json"
 id_map = json.load(open(ID_MAP_PATH)) if os.path.exists(ID_MAP_PATH) else {}

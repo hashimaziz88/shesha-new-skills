@@ -10,6 +10,7 @@ Passes:
   Pass 1b    – Set FK links whose target was created after the record itself (self-references)
   Pass 2     – Create junction entity records for M:M relationships
   Pass 3     – Export Airtable record comments (they have no place in Shesha yet)
+  Pass 4     – Upload Airtable attachments to Shesha as stored files on the same record
 
 Reconcile mode (--reconcile):
   Updates already-migrated records with the current field mapping (including the
@@ -19,6 +20,7 @@ State is stored in migration-state/ for restartability:
   id-map.json             – Airtable record ID → Shesha GUID (skip already-inserted records)
   junction-map.json       – M:M links already created (re-runs never duplicate a link)
   skipped-records.json    – Airtable records skipped on purpose (empty rows)
+  attachment-map.json     – Airtable attachment ID → Shesha stored file ID (no duplicate uploads)
   A --dry-run never writes these files.
   {base-name}/
     balancing-report.md   – counts, errors, data warnings, lossy mappings, comments
@@ -64,6 +66,7 @@ parser.add_argument("--reconcile", action="store_true",
 parser.add_argument("--keep-empty-rows", action="store_true",
                     help="Also migrate Airtable rows that have no field values (skipped by default)")
 parser.add_argument("--no-comments", action="store_true", help="Don't export Airtable record comments")
+parser.add_argument("--no-attachments", action="store_true", help="Don't upload Airtable attachments to Shesha")
 parser.add_argument("--report-dir", default=None,
                     help="Override the output folder for reports (default: migration-state/{base-name}/)")
 args = parser.parse_args()
@@ -90,11 +93,14 @@ os.makedirs("migration-state", exist_ok=True)
 ID_MAP_PATH       = "migration-state/id-map.json"
 JUNCTION_MAP_PATH = "migration-state/junction-map.json"
 SKIPPED_PATH      = "migration-state/skipped-records.json"
+ATTACH_MAP_PATH   = "migration-state/attachment-map.json"
 id_map       = json.load(open(ID_MAP_PATH)) if os.path.exists(ID_MAP_PATH) else {}
 # Junctions already created, keyed "Junction|thisId|otherId", so re-runs and
 # reconcile never create the same link twice.
 junction_map = json.load(open(JUNCTION_MAP_PATH)) if os.path.exists(JUNCTION_MAP_PATH) else {}
 skipped      = json.load(open(SKIPPED_PATH)) if os.path.exists(SKIPPED_PATH) else {}
+attach_map   = json.load(open(ATTACH_MAP_PATH)) if os.path.exists(ATTACH_MAP_PATH) else {}
+attach_counts = Counter()   # uploaded / existing / failed / would_upload
 
 errors   = []   # {table, at_id, entity, message}
 warnings = []   # data that did not reach Shesha but did not fail a record
@@ -120,6 +126,7 @@ def save_json(path, data):
 def save_id_map():       save_json(ID_MAP_PATH, id_map)
 def save_junction_map(): save_json(JUNCTION_MAP_PATH, junction_map)
 def save_skipped():      save_json(SKIPPED_PATH, skipped)
+def save_attach_map():   save_json(ATTACH_MAP_PATH, attach_map)
 
 def warn(table: str, at_id: str, field: str, message: str):
     warnings.append({"table": table, "at_id": at_id, "field": field, "message": message})
@@ -255,7 +262,7 @@ def sh_update(entity: str, shesha_id: str, payload: dict, ctx: dict | None = Non
     return False
 
 # ── Field transformation ──────────────────────────────────────────────────────
-LOSSY = st.lossy_groups(enum_map)
+LOSSY = st.lossy_groups(enum_map)   # recomputed in main() once enum_map is fitted to the backend
 
 def resolve_enum(value: str | None, enum_ref: str) -> int | None:
     if value is None:
@@ -566,9 +573,69 @@ def export_comments(all_records: dict):
         warn(table, at_id, "comments", f"{len(cs)} comment(s) exported to comments.md — not stored in Shesha")
     print(f"  {len(comments_out)} comments on {len(with_comments)} records exported")
 
+def upload_attachments(all_records: dict, at_schema_map: dict):
+    """Pass 4: Airtable attachment fields → Shesha stored files owned by the migrated record
+    (visible wherever the record's form shows a file list). attachment-map.json prevents
+    duplicate uploads on re-runs. Airtable's download links expire after a few hours, so
+    this runs on the records fetched at the start of this run."""
+    for table_name, recs in all_records.items():
+        tdef = entity_map["tables"].get(table_name)
+        at_t = at_schema_map.get(table_name)
+        if not tdef or not at_t:
+            continue
+        att_fields = [f["name"].strip() for f in at_t["fields"] if f["type"] == "multipleAttachments"]
+        if not att_fields:
+            continue
+        entity = tdef["entity"]
+        full_name = st.entity_full_name(schema, entity, f"{MOD}.Domain")
+        for rec in recs:
+            sh_id = id_map.get(rec["id"])
+            fields = {k.strip(): v for k, v in rec.get("fields", {}).items()}
+            for fname in att_fields:
+                for att in fields.get(fname) or []:
+                    att_id = att.get("id")
+                    if att_id in attach_map:
+                        attach_counts["existing"] += 1
+                        continue
+                    if not sh_id:
+                        continue
+                    if args.dry_run:
+                        attach_counts["would_upload"] += 1
+                        continue
+                    ok = False
+                    try:
+                        dl = requests.get(att["url"], timeout=REQUEST_TIMEOUT)
+                        if dl.ok:
+                            r = sh_session.post(
+                                f"{SH_URL}/api/StoredFile/Upload",
+                                files={"file": (att.get("filename", "file"), dl.content,
+                                                att.get("type") or "application/octet-stream")},
+                                data={"ownerId": sh_id, "ownerType.entityType": full_name,
+                                      "ownerType.module": MOD, "ownerType.name": entity},
+                                timeout=REQUEST_TIMEOUT * 5)
+                            if r.ok and r.json().get("success", True):
+                                attach_map[att_id] = (r.json().get("result") or {}).get("id") or "uploaded"
+                                ok = True
+                            else:
+                                errors.append({"table": table_name, "at_id": rec["id"], "entity": "StoredFile",
+                                               "status": r.status_code, "message": r.text[:300],
+                                               "payload": att.get("filename", "")})
+                        else:
+                            warn(table_name, rec["id"], fname, f"Attachment '{att.get('filename')}' could not be "
+                                 f"downloaded from Airtable (HTTP {dl.status_code}) — not uploaded")
+                    except requests.RequestException as e:
+                        warn(table_name, rec["id"], fname, f"Attachment '{att.get('filename')}' failed: {e}")
+                    attach_counts["uploaded" if ok else "failed"] += 1
+            save_attach_map()
+    c = attach_counts
+    if args.dry_run:
+        print(f"  Would upload {c['would_upload']} attachments ({c['existing']} already uploaded)")
+    else:
+        print(f"  {c['uploaded']} attachments uploaded, {c['existing']} already uploaded, {c['failed']} failed")
+
 # ── Entry point ───────────────────────────────────────────────────────────────
 def main():
-    global entity_map, schema
+    global entity_map, schema, enum_map, LOSSY
 
     logged_in = False
     if args.dry_run:
@@ -585,6 +652,9 @@ def main():
     print("\n── Pre-flight: checking the entity map against the backend ──")
     schema = st.load_domain_schema(cfg, cfg.get("project_root", "."))
     entity_map, notes, problems = st.adapt_entity_map(entity_map_raw, schema)
+    enum_map, enum_notes = st.adapt_enum_map(enum_map, entity_map, schema)
+    LOSSY = st.lossy_groups(enum_map)
+    notes += enum_notes
     if schema:
         print(f"  Read {len(schema)} entity classes from the backend source")
     else:
@@ -703,6 +773,12 @@ def main():
         print("\n── Pass 3: Exporting Airtable comments ──")
         export_comments(all_records)
 
+    # PASS 4: attachments
+    if not args.no_attachments and cfg.get("migrate_attachments", True):
+        print("\n── Pass 4: Uploading Airtable attachments ──")
+        if logged_in or args.dry_run:
+            upload_attachments(all_records, at_schema_map)
+
     # ── Balancing report — saved in migration-state/{base-name}/ ─────────────
     safe_base = re.sub(r"[^\w\s-]", "", base_name)
     safe_base = re.sub(r"\s+", "_", safe_base.strip())
@@ -808,6 +884,16 @@ def main():
         lines.append(f"\nEvery warning, with its Airtable record ID, is in `{report_dir / 'warnings.json'}`.")
     else:
         lines.append("\n✅ No data warnings.")
+
+    if sum(attach_counts.values()):
+        c = attach_counts
+        lines.append("\n## Attachments\n")
+        if args.dry_run:
+            lines.append(f"- Would upload {c['would_upload']} files ({c['existing']} already uploaded)")
+        else:
+            lines.append(f"- {c['uploaded']} files uploaded to Shesha, {c['existing']} already uploaded, {c['failed']} failed")
+        lines.append("- Files are stored against the migrated record. They show on any form that has a "
+                     "file list for that record (add one in the form designer where missing).")
 
     if comments_out:
         lines.append(f"\n## Airtable Comments ({len(comments_out)})\n")
