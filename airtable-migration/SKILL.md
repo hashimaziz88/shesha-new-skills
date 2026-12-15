@@ -40,10 +40,27 @@ All scripts run from the **project root** (where `migration.config.json` lives).
 ## Prerequisites
 
 ```powershell
-pip install requests   # only dependency beyond stdlib
+pip install requests   # only dependency beyond stdlib (Python 3.9+)
 ```
 
 Check `migration.config.json` has: `airtable_pat`, `airtable_base_id`, `shesha_url`, `shesha_username`, `shesha_password`, `module_namespace`.
+
+Optional config keys:
+- `domain_dir` — folder holding the backend's domain entity classes (`…/Shesha.RequirementsStudio.Domain/Domain`). Found automatically when the scripts run from the project root; set it when running elsewhere.
+- `project_root` — where to search for the domain folder (default: current folder).
+
+**Airtable token scopes:** `data.records:read`, `schema.bases:read`, and `data.recordComments:read` (to export record comments — without it the migration still runs and the report says comments were not exported).
+
+## Backend Compatibility (automatic)
+
+All three scripts read the backend's C# entity classes (`schema_tools.py`) and fit `entity-map.json` to the backend that is actually running, so a version difference shows up in the reports instead of as 404s and silent gaps:
+
+- **Projects:** backends without a `ProjectsDefinition` entity use `BaseProject` for projects (link tables such as `ModuleDefinitionProject` point at `baseProject`). The Airtable Projects table then migrates into `BaseProject` records (`projects_fallback` in `entity-map.json`), and every "Project" link uses the `baseProject` key. Each migrated record's owning `baseProject` is still the base-level BaseProject.
+- **Property names:** `shesha_alternatives` lists other names a property has had (e.g. Menu `parentMenu`/`parent`); the first that exists is used.
+- **Text lengths:** `[StringLength]` becomes `max_length`; longer text is truncated and reported.
+- **Missing pieces:** a mapped table, property or link table the backend doesn't have is removed from the run and listed under **Backend Compatibility** in every report.
+
+Without the source (no `domain_dir`), `migrate.py` probes each entity's API instead: a 404 marks the table or link table as unavailable, and a missing `ProjectsDefinition` triggers the same Projects fallback.
 
 ## Phase 1: Schema Analysis
 
@@ -125,15 +142,17 @@ python .claude/skills/airtable-migration/scripts/migrate.py --table "Notificatio
 ```
 
 **Strategy:**
-- **Pass 1**: Creates all entity records with simple fields + FK references. Saves Airtable ID → Shesha GUID in `migration-state/id-map.json`
+- **Pre-flight**: fits the entity map to the backend (see Backend Compatibility)
+- **Pass 1**: Creates all entity records with simple fields + FK references. Saves Airtable ID → Shesha GUID in `migration-state/id-map.json`. Airtable rows with no field values at all are skipped (listed in `skipped-records.json` and the report; `--keep-empty-rows` to keep them)
 - **Pass 1b**: Sets FK links whose target was created after the record itself (self-references such as Menu → Parent or Entity → Base Class, or tables later in `migration_order`)
 - **Pass 2**: Creates M:M junction entity records using the ID map. Each link created is recorded in `migration-state/junction-map.json`
+- **Pass 3**: Exports Airtable record comments to `comments.md` / `comments.json` (Shesha has no place for them yet; `--no-comments` to skip)
 
 **Restartability**: Already-migrated records (in `id-map.json`) and links (in `junction-map.json`) are skipped. Safe to re-run after failures: no duplicate records or links.
 
 **No silent loss:** anything that is saved but loses data — an option missing from `enum-map.json`, text truncated by `max_length`, a second link dropped by a single FK, a link to a record that was not migrated — is listed under **Data Warnings** in the balancing report and in `warnings.json`.
 
-**Upgrading from a run made before `junction-map.json` existed:** links for those older records may already exist in Shesha, so pass 2 only creates links for records inserted in the current run and prints a warning. To back-fill links for older records, rebuild `junction-map.json` from Shesha first (or confirm no links exist yet and create an empty `{}` file).
+**Upgrading from a run made before `junction-map.json` existed:** the script reads the links that already exist in Shesha and rebuilds `junction-map.json` first, so only missing links are created. If the link tables can't be read, it falls back to creating links only for records inserted in the current run, and says so.
 
 ## Phase 3b: Reconcile (Back-fill Missing Fields)
 
@@ -166,6 +185,10 @@ After migration, read the report and present a summary:
 - Number of failed records
 - Any errors from `migration-state/{base-name}/errors.json` (each error names the Airtable table and record ID)
 - Any data warnings from `migration-state/{base-name}/warnings.json`
+- **Lossy Value Mappings**: Airtable options stored as a value shared with other options (e.g. "Req Ready" and "Tested" both → Done) — a BA decision
+- **Airtable Comments**: exported to `comments.md`
+
+`verify.py` then checks every record × every mapped field, the generated Name, FK links and **M:M links** (each expected link must exist in its link table). Empty rows skipped on purpose are counted separately, not as missing.
 
 If failures exist, investigate `errors.json`, fix the root cause, and re-run Phase 3 (already-inserted records are automatically skipped).
 
@@ -217,13 +240,19 @@ Enum value mappings (Airtable option name → Shesha integer) are in `references
 
 4. **ViewType**: "Picker"→Picker(7), "Workflow"→Workflow(8). All mapped.
 
-5. **Attachments**: Airtable `multipleAttachments` fields exist on most tables — skipped globally via `skip_field_types`. No `StoredFile` property on these entities. Explicitly skipped, not silently dropped.
+5. **Attachments**: Airtable `multipleAttachments` fields exist on most tables — skipped globally via `skip_field_types`. No `StoredFile` property on these entities. Explicitly skipped, not silently dropped. (Open question: upload them as Shesha StoredFiles.)
 
 6. **Notification Mechanism**: Airtable `multipleSelects` field → `RefListRsNotificationType` bitflags (Email=1, SMS=2, Push=4, InApp=8, Webhook=16, SignalR=32). Stored as `MechanismLkp` bigint. If records were migrated before mechanism was added, run `--reconcile --table "Notifications"` to back-fill.
 
 7. **API Other Standard Restrictions**: Airtable `multipleSelects` (e.g., "Restrict by Facility Context") → joined as comma-separated string into `ApiDefinition.OtherStandardRestrictions` (max 500 chars). If records were migrated before this was added, run `--reconcile --table "APIs"`.
 
-8. **View Reqs "Name"**: The Airtable "View Reqs" table has no "Name" field. The `ViewRequirement.Name` property is populated from the "Requirement" field via the `name_field` fallback in the migration script.
+8. **View Reqs "Name"**: The Airtable "View Reqs" table has no "Name" field. `ViewRequirement.Name` is built as `{Num} - {Requirement}` (`name_prefix_field` + `name_field`), cut to the property's length, so the Airtable requirement number is kept. `--reconcile` fills it in on records migrated before this existed.
+
+10. **Fields with no property of their own (`fold_fields`)**: kept as labelled lines in a text property instead of being dropped — Views "Owner" and "Process Type" → `notes` ("Owner: Melissa Ndlovu"); Releases "Release Namev", "Start Date", "BA", "Dev", "Tester" → `description`. People fields (`singleCollaborator`) are no longer skipped by type, so `analyze.py` lists any that are neither mapped nor folded.
+
+11. **Fields mapped after review against the backend source**: Background Jobs "Logic / Requirements", "Triggering Schedule", and links "Uses Notification Templates" / "Uses Configs" / "Uses Other Reqs" (`BackgroundJobUsedNotification` etc.); Reports "Report Filters", "Report Layout", "Data Filtering Logic"; View Reqs "Separate DevOps Card"; RefListItems "Status"; Menu "View to Link to" (`MenuDefinitionLinkedView`); Config "Logic / Requirements" → `logicRequirements`.
+
+12. **Comments**: Airtable record comments are exported to `comments.md` (with author and date), not stored in Shesha. Open question: store them as Shesha Notes on each record.
 
 9. **Reverse-link fields (skipped)**: Fields like "Used by Views", "Used by Background Jobs", "Used by View Reqs" are Airtable reverse-link computed fields — they have no data of their own. The relationship is captured from the owning side (e.g., ViewDefinition.RequiredApis). These are the ONLY legitimately skippable fields under the zero data loss policy.
 

@@ -6,6 +6,8 @@ Outputs: migration-state/{base-name}/mapping-report.md  (human-readable issues)
 Run: python analyze.py [--config migration.config.json] [--map path/to/entity-map.json]
 """
 
+from __future__ import annotations  # "str | None" hints on Python 3.9 (macOS default)
+
 import json, sys, os, re, argparse
 from pathlib import Path
 from datetime import datetime
@@ -31,7 +33,13 @@ script_dir = Path(__file__).parent
 map_path   = Path(args.map) if args.map else script_dir.parent / "references" / "entity-map.json"
 enum_path  = script_dir.parent / "references" / "enum-map.json"
 
-entity_map = json.load(open(map_path))
+sys.path.insert(0, str(script_dir))
+import schema_tools as st
+
+entity_map_raw = json.load(open(map_path))
+# Fit the map to the backend in this project (reads its C# entity classes, if found)
+schema = st.load_domain_schema(cfg, cfg.get("project_root", "."))
+entity_map, schema_notes, schema_problems = st.adapt_entity_map(entity_map_raw, schema)
 enum_map   = json.load(open(enum_path))
 
 os.makedirs("migration-state", exist_ok=True)
@@ -139,6 +147,8 @@ def check_table(table_name, tdef):
 
     # Detect unmapped Airtable fields (not in skip lists, not computed)
     all_mapped = (set(tdef.get("fields", {}).keys()) |
+                  set(tdef.get("fold_fields", {}).keys()) |
+                  ({tdef["name_prefix_field"]} if tdef.get("name_prefix_field") else set()) |
                   set(tdef.get("fk_fields", {}).keys()) |
                   set(tdef.get("mm_fields", {}).keys()) |
                   skip_by_table)
@@ -236,6 +246,52 @@ if multi:
         lines.append(f"| {w['table']} | `{w['field']}` | `{w['shesha']}` |")
 
 # Known enum mapping notes
+# Backend compatibility (from the backend's entity classes)
+lines.append("\n## Backend Compatibility\n")
+if schema is None:
+    lines.append("Backend source not found, so the map was not checked against the backend. "
+                 "Run from the project root, or set `\"domain_dir\"` in the config to the folder "
+                 "holding the domain entity classes (…/Domain/Domain).\n")
+else:
+    lines.append(f"Checked against {len(schema)} entity classes in the backend source.\n")
+    for n in schema_notes:
+        lines.append(f"- {n}")
+    if schema_problems:
+        lines.append("\n| Airtable table | Field | Problem |")
+        lines.append("|---|---|---|")
+        for p in schema_problems:
+            lines.append(f"| {p['table']} | {p['field']} | {p['message']} |")
+        total_issues += len(schema_problems)
+    elif not schema_notes:
+        lines.append("✅ Every mapped table, property and link table exists in the backend.")
+
+# Options that will be stored as a value shared with other options (or as empty)
+lossy = st.lossy_groups(enum_map)
+lossy_lines = []
+for tname, tdef in entity_map["tables"].items():
+    at_t = at_tables.get(tname)
+    if not at_t:
+        continue
+    at_f = {f["name"].strip(): f for f in at_t["fields"]}
+    for at_name, fdef in tdef.get("fields", {}).items():
+        ref = fdef.get("enum_ref")
+        if fdef.get("type") != "enum" or at_name not in at_f or ref not in lossy:
+            continue
+        used = [c["name"] for c in at_f[at_name].get("options", {}).get("choices", [])]
+        for v, group in lossy[ref].items():
+            here = [o for o in group if o in used]
+            if v is None and here:
+                lossy_lines.append(f"| {tname} | {at_name} | {', '.join(here)} | empty |")
+            elif len({st.norm(o) for o in here}) > 1:
+                lossy_lines.append(f"| {tname} | {at_name} | {', '.join(here)} | {v} |")
+if lossy_lines:
+    lines.append("\n## Lossy Value Mappings (BA decision needed)\n")
+    lines.append("These Airtable options are stored as the same value (or as empty), so they can't be "
+                 "told apart after migration:\n")
+    lines.append("| Table | Field | Airtable options | Stored as |")
+    lines.append("|---|---|---|---|")
+    lines.extend(lossy_lines)
+
 lines.append("\n## Known Mapping Decisions\n")
 for ref, vals in enum_map.items():
     if ref.startswith("_"): continue
@@ -267,6 +323,8 @@ issues_out = {"errors": issues, "warnings": warnings, "summary": summary,
 with open(issues_path, "w") as f:
     json.dump(issues_out, f, indent=2)
 print(f"Issues JSON written to: {issues_path}")
+for p in schema_problems:
+    print(f"  Backend: {p['table']}.{p['field']}: {p['message']}")
 print(f"\nResult: {total_issues} errors, {total_warnings} warnings across {len(summary)} tables")
 if total_issues > 0:
     print(f"ACTION REQUIRED: Review {report_path} before running migrate.py")
