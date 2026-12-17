@@ -25,10 +25,13 @@ If a property is added to a Shesha entity AFTER records have already been migrat
 
 ## Overview
 
-Five phases — run them in order, but each is independently re-runnable:
+Run the phases in order; each one can be run again safely:
 
 | Phase | Command | Output |
 |---|---|---|
+| 0a. People | `python .claude/skills/airtable-migration/scripts/export-collaborators.py` | `airtable-collaborators.csv` (private) |
+| 0b. Set-up | `python .claude/skills/airtable-migration/scripts/setup-config.py --apply` | Roles, clickable links, Owner field, Attachments tabs |
+| 0c. Accounts | `python .claude/skills/airtable-migration/scripts/import-users.py --apply` | Accounts + `users-PRIVATE-passwords.csv` (private) |
 | 1. Analyze | `python .claude/skills/airtable-migration/scripts/analyze.py` | `migration-state/{base-name}/mapping-report.md` |
 | 2. Review | User + Claude review and fix issues | Updated entity files / enum-map.json |
 | 3. Migrate | `python .claude/skills/airtable-migration/scripts/migrate.py` | `migration-state/{base-name}/balancing-report.md` |
@@ -36,6 +39,57 @@ Five phases — run them in order, but each is independently re-runnable:
 | 4. Report | Read balancing-report.md | Summary to user |
 
 All scripts run from the **project root** (where `migration.config.json` lives). Every output file is written into `migration-state/{base-name}/` — one folder per Airtable base, keeping multi-base runs cleanly separated.
+
+**Order matters:** run the accounts step (0c) **before** Migrate (3). The migration links each
+Airtable "User" field (e.g. a view's Owner) to the matching Requirements Studio person by email;
+anyone without an account then falls back to text in Notes and is reported. If accounts are added
+later, run `migrate.py --reconcile` to link them.
+
+## Phase 0: People, roles and screens
+
+Forms and roles are stored in the Requirements Studio database, so a fresh or restored database
+needs this set-up again. All three scripts read `migration.config.json` from the project root
+and print no secrets. Each has a dry run (no `--apply`) that shows the plan and changes nothing.
+
+**0a. `export-collaborators.py`** — reads who has access to the Airtable base, and at what level,
+through Airtable's *Get base collaborators* API (open to all plans; needs `schema.bases:read` or
+`workspacesAndBases:read`). Writes `airtable-collaborators.csv` (name, email, level). Keep it
+private; don't commit it.
+
+**0b. `setup-config.py`** — configuration that lives in the database:
+- creates the roles **Requirements Admin**, **Requirements Editor** and **Requirements Viewer**;
+- on every `*-details` form, replaces each URL text field (`mockupUrl`, `viewUrl`, `devOpsWiUrl`,
+  `devOpsBoardUrl`) with a **link component** that keeps the field's label and opens in a new tab.
+  The link's Content and URL are JS settings (`return data?.<field> ?? '';`), so the address is not
+  HTML-escaped; a hidden text field bound to the same property stays next to it, because Shesha only
+  loads properties that input fields ask for. Duplicate or hand-placed links for the same field are removed;
+- adds an **Owner** person picker under Module on the view details form;
+- adds an **Attachments** tab (file list, owner = the record) to every details form, which shows
+  the files the migration uploads;
+- fixes the tabs that list related records (e.g. a project's Releases): their "this record only"
+  filter was written into the data source URL, where Shesha replaces it with the table's own empty
+  filter, so every record showed. Each is switched to an entity data source with a permanent filter
+  on the open record (`{{data.id}}`), as Shesha's page generator does;
+- saves through `ConfigurationStudio/UpdateItem` and clears the client-side form cache.
+
+**0c. `import-users.py`** — one account per person, via `UserManagement/Create` (account type
+Internal, must change password at first sign-in) and `ShaRoleAppointedPersonActions/AddToRole`:
+
+| Airtable level | Role | Permissions |
+|---|---|---|
+| owner / create | Requirements Admin (+ Shesha's User Administrator) | rs:view, rs:edit, rs:delete |
+| edit | Requirements Editor | rs:view, rs:edit |
+| comment / read | Requirements Viewer | rs:view |
+| named in a User field (e.g. Owner) but no access to the base | Requirements Viewer | rs:view |
+
+A copied base keeps the people picked in User fields even when they have no access to the copy
+(Airtable shows them with a no-access symbol); they get Viewer accounts so their records can be
+linked. Temporary passwords go only to `users-PRIVATE-passwords.csv` (owner-readable only) and are
+reused for the same email on later runs, so people keep the same password after a database reset.
+Existing accounts are left alone. It also creates the permissions `rs:view`, `rs:edit` and `rs:delete`.
+
+> Not yet automated: granting those permissions to the roles, and making record types require them,
+> so Viewers are view-only. Until then any signed-in user can edit.
 
 ## Prerequisites
 
@@ -49,7 +103,7 @@ Optional config keys:
 - `domain_dir` — folder holding the backend's domain entity classes (`…/Shesha.RequirementsStudio.Domain/Domain`). Found automatically when the scripts run from the project root; set it when running elsewhere.
 - `project_root` — where to search for the domain folder (default: current folder).
 
-**Airtable token scopes:** `data.records:read`, `schema.bases:read`, and `data.recordComments:read` (to export record comments — without it the migration still runs and the report says comments were not exported).
+**Airtable token scopes:** `data.records:read`, `schema.bases:read` (also used to read collaborators), and `data.recordComments:read` (to export record comments — without it the migration still runs and the report says comments were not exported).
 
 ## Backend Compatibility (automatic)
 
@@ -150,7 +204,9 @@ python .claude/skills/airtable-migration/scripts/migrate.py --table "Notificatio
 - **Pass 3**: Exports Airtable record comments to `comments.md` / `comments.json` (Shesha has no place for them yet; `--no-comments` to skip)
 - **Pass 4**: Uploads Airtable attachments as Shesha stored files on the migrated record (see Known Mapping Decisions 5)
 
-**Restartability**: Already-migrated records (in `id-map.json`) and links (in `junction-map.json`) are skipped. Safe to re-run after failures: no duplicate records or links.
+**Restartability**: Already-migrated records (in `id-map.json`) and links (in `junction-map.json`) are skipped. Safe to re-run after failures: no duplicate records or links. Airtable requests that time out or lose the connection are retried (up to 6 times, with a growing wait) before the run stops.
+
+**Base-level project:** the BaseProject created for the Airtable base gets status Active and the description "Migrated from Airtable base {name} ({id})".
 
 **No silent loss:** anything that is saved but loses data — an option missing from `enum-map.json`, text truncated by `max_length`, a second link dropped by a single FK, a link to a record that was not migrated — is listed under **Data Warnings** in the balancing report and in `warnings.json`.
 
@@ -205,6 +261,7 @@ If failures exist, investigate `errors.json`, fix the root cause, and re-run Pha
 | `enum` | singleSelect | `long?` (reflist) | Maps via `enum-map.json` |
 | `multiselect_enum` | multipleSelects | `long?` (bitflags reflist) | OR-combined bitmask; enum values MUST be powers of 2 |
 | `multiselect_text` | multipleSelects | `string` | Values joined with `", "` |
+| `person` | singleCollaborator / multipleCollaborators | `Person` reference | Matched to an existing Person by email, then by name; if there is none, the value is kept as text through `fold_fields` and reported. Run the accounts step first |
 
 ## Entity → Airtable Table Mapping
 
