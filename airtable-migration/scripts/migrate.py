@@ -134,14 +134,27 @@ def warn(table: str, at_id: str, field: str, message: str):
 # ── Airtable helpers ──────────────────────────────────────────────────────────
 AT_HDRS = {"Authorization": f"Bearer {PAT}"}
 
+at_session = requests.Session()   # reuses one connection to Airtable for every request
+
 def at_get(url: str, params: dict | None = None):
-    """GET from Airtable, waiting 30 s and retrying when rate-limited (HTTP 429)."""
-    for attempt in range(5):
-        r = requests.get(url, headers=AT_HDRS, params=params, timeout=REQUEST_TIMEOUT)
+    """GET from Airtable. Waits and retries when rate-limited (HTTP 429), and when the
+    connection times out or drops (a slow network should not stop the whole migration)."""
+    r = None
+    for attempt in range(6):
+        try:
+            r = at_session.get(url, headers=AT_HDRS, params=params, timeout=REQUEST_TIMEOUT)
+        except (requests.Timeout, requests.ConnectionError) as e:
+            wait = 5 * (attempt + 1)
+            print(f"    Airtable did not answer ({type(e).__name__}), retrying in {wait} s...")
+            time.sleep(wait)
+            continue
         if r.status_code != 429:
             return r
         print("    Airtable rate limit reached, waiting 30 s...")
         time.sleep(30)
+    if r is None:
+        raise SystemExit("Airtable could not be reached after 6 tries - check the internet "
+                         "connection and run the migration again (it carries on where it stopped).")
     return r
 
 def at_fetch_all(table_id_or_name: str) -> list:
@@ -323,6 +336,18 @@ def transform_simple_fields(at_fields: dict, tdef: dict, table: str = "", at_id:
                     warn(table, at_id, at_name, f"Option '{item}' has no mapping in enum-map['{fdef.get('enum_ref', '')}'] — left out")
             if bitmask > 0:
                 payload[fdef["shesha"]] = bitmask
+        elif t == "person":
+            # Airtable collaborator field: {"id", "email", "name"} (or a list of them)
+            first = (val[0] if isinstance(val, list) and val else val) or {}
+            email = (first.get("email") or "") if isinstance(first, dict) else ""
+            pname = (first.get("name") or "") if isinstance(first, dict) else str(first)
+            pid = persons.get(email.strip().lower()) or persons.get(pname.strip().lower())
+            if pid:
+                payload[fdef["shesha"]] = {"id": pid}
+                person_resolved.add((table, at_id, at_name))
+            else:
+                warn(table, at_id, at_name, f"'{pname or email}' has no Requirements Studio account - "
+                     f"kept as text in notes (run import-users.py before the migration to link it)")
         elif t == "multiselect_text":
             # Airtable multipleSelects is a list of strings; join as comma-separated
             items = val if isinstance(val, list) else [val]
@@ -336,6 +361,8 @@ def apply_fold_fields(payload: dict, at_fields: dict, tdef: dict, table: str, at
     lines ("Owner: Melissa Ndlovu") appended to a text property. Returns True if any."""
     lines = {}
     for at_name, target in tdef.get("fold_fields", {}).items():
+        if (table, at_id, at_name) in person_resolved:
+            continue   # already stored as a real person link
         text = st.field_text(at_fields.get(at_name))
         if text:
             lines.setdefault(target, []).append(f"{at_name}: {text}")
@@ -392,6 +419,28 @@ def transform_fk_fields(at_fields: dict, tdef: dict, table: str = "", at_id: str
             pending_fks.append({"table": table, "entity": tdef["entity"], "at_id": at_id,
                                 "field": at_name, "shesha": fkdef["shesha"], "target_at_id": links[0]})
     return payload
+
+# People (Shesha Person records), used for Airtable collaborator fields like Owner
+persons: dict = {}            # lower-case email / full name -> Person id
+person_resolved: set = set()  # (table, at_id, field) set as a real person link
+
+def load_persons():
+    """Reads every Person once (read-only). Accounts made by import-users.py appear here."""
+    persons.clear()
+    try:
+        r = sh_session.get(f"{SH_URL}/api/dynamic/Shesha/Person/Crud/GetAll",
+                           params={"maxResultCount": 5000,
+                                   "properties": "id fullName firstName lastName emailAddress1"},
+                           timeout=REQUEST_TIMEOUT)
+        items = (r.json().get("result") or {}).get("items", []) if r.ok else []
+    except (requests.RequestException, ValueError):
+        items = []
+    for p in items:
+        full = f"{p.get('firstName') or ''} {p.get('lastName') or ''}".strip()
+        for key in (p.get("emailAddress1"), p.get("fullName"), full):
+            if key:
+                persons.setdefault(key.strip().lower(), p.get("id"))
+    print(f"  People found in Requirements Studio: {len(items)}")
 
 # ── Main migration ────────────────────────────────────────────────────────────
 def migrate_table(table_name: str, tdef: dict, base_project_id: str, at_records: list):
@@ -648,6 +697,9 @@ def main():
     else:
         sh_login(); logged_in = True
 
+    if logged_in:
+        load_persons()
+
     # ── Pre-flight: fit the entity map to the backend that is running ─────────
     print("\n── Pre-flight: checking the entity map against the backend ──")
     schema = st.load_domain_schema(cfg, cfg.get("project_root", "."))
@@ -701,7 +753,9 @@ def main():
         bp_id = sh_create("BaseProject", {
             "name":          base_name,
             "airtableBaseId": BASE,
-            "isActive":      True
+            "isActive":      True,
+            "status":        4,   # RefListRsStatus.Active: the container project for this Airtable base
+            "description":   f"Migrated from Airtable base {base_name} ({BASE})"
         })
         if not bp_id:
             sys.exit("ERROR: Failed to create BaseProject — cannot continue")

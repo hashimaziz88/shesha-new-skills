@@ -271,6 +271,7 @@
       "entity": "ViewDefinition",
       "name_field": "Name",
       "fields": {
+        "Owner":            { "shesha": "owner", "type": "person" },
         "Name":             { "shesha": "name", "type": "text", "required": true },
         "Status":           { "shesha": "status", "type": "enum", "enum_ref": "status_general" },
         "Sequence":         { "shesha": "sequence", "type": "number" },
